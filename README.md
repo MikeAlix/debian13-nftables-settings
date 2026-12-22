@@ -1,0 +1,230 @@
+# debian13-nftables-settings.sh — управление nftables для Debian 13
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Debian 13](https://img.shields.io/badge/Debian-13%20trixie-A81D33?logo=debian&logoColor=white)
+
+Самостоятельный скрипт для управления nftables в Debian 13: открытие и закрытие
+входящих портов, DNAT-проброс портов с внешнего интерфейса во внутреннюю сеть
+Incus и умеренные правила безопасности сервера.
+
+Скрипт не требует других скриптов и сам создаёт `/etc/nftables.conf` и таблицу
+`inet debian13_settings`. Таблица Incus `inet incus` не изменяется.
+
+## Возможности
+
+- интерактивное меню с вводом данных по подсказкам — запуск без аргументов;
+- открытие и закрытие **любых** разрешённых входящих TCP/UDP-портов;
+- DNAT-проброс IPv4 с внешнего интерфейса на внутренний IP:порт Incus;
+- проверка, что текущий SSH-порт остаётся открытым, перед применением правил;
+- защита от закрытия порта, который сейчас используется SSH;
+- базовые правила безопасности без избыточных ограничений;
+- сохранение состояния и автоматическое восстановление правил после перезагрузки.
+
+## Требования
+
+- Debian 13 (`trixie`), systemd, root;
+- `nftables` и `iproute2` (`nft`, `ip`, `ss`);
+- для NAT-проброса — установленный и запущенный Incus с включённым forwarding;
+- для SSH-проверки — `openssh-server` (`sshd -T`). Если SSH не установлен,
+  проверка SSH просто не применяется.
+
+## Быстрый старт
+
+```bash
+chmod +x debian13-nftables-settings.sh
+sudo bash debian13-nftables-settings.sh
+```
+
+Без аргументов открывается интерактивное меню:
+
+```text
+  1) Открыть порт
+  2) Закрыть порт
+  3) Показать открытые порты
+  4) Добавить проброс порта (DNAT в сеть Incus)
+  5) Удалить проброс порта
+  6) Показать пробросы
+  7) Применить настройки и security-правила
+  8) Статус
+  0) Выход
+```
+
+Выберите номер, после чего скрипт запросит данные: порт, протокол, IP:порт
+назначения, внешний интерфейс. Некорректный ввод не завершает скрипт — он
+попросит повторить. После действия меню остаётся открытым.
+
+## Первый запуск
+
+При первом применении скрипт создаёт `/etc/debian13-nftables-settings/` и
+формирует начальный список разрешённых портов из:
+
+- текущих SSH-портов из `sshd -T`;
+- публично слушающих TCP/UDP-портов (по `ss -lntu`, кроме loopback);
+- прежнего файла `ports.conf`, если он уже есть;
+- множеств `allowed_tcp_ports`/`allowed_udp_ports` таблицы
+  `inet debian13_setup`, если на сервере осталась такая таблица.
+
+Если TCP-портов не найдено, добавляется TCP 22. После инициализации список
+портов считается авторитетным: новые сервисы автоматически не открываются,
+порт нужно открыть командой `open` или через меню.
+
+Прежний `/etc/nftables.conf` копируется в
+`/etc/debian13-nftables-settings/nftables.conf.backup`, после чего скрипт
+записывает собственный конфиг. Если в системе активна конфликтующая таблица
+`inet debian13_setup`, при применении она удаляется. Таблица Incus `inet incus`
+не затрагивается.
+
+## Управление портами
+
+Все открытые порты хранятся в одном списке и показаны командой `ports`:
+
+```bash
+sudo bash debian13-nftables-settings.sh ports
+```
+
+Пример вывода:
+
+```text
+Разрешённые входящие порты (debian13-nftables-settings):
+  tcp: 22 8080 8443
+  udp: 51820
+```
+
+Открытие и закрытие:
+
+```bash
+# TCP по умолчанию
+sudo bash debian13-nftables-settings.sh open 8080
+
+# Явный протокол
+sudo bash debian13-nftables-settings.sh open 443/tcp
+sudo bash debian13-nftables-settings.sh open 51820/udp
+
+# Закрыть любой порт из списка
+sudo bash debian13-nftables-settings.sh close 8080
+sudo bash debian13-nftables-settings.sh close 51820/udp
+```
+
+### Защита SSH
+
+Перед применением конфигурации скрипт проверяет, что все текущие SSH-порты
+(`sshd -T`) присутствуют в списке разрешённых TCP-портов. Если хотя бы одного
+нет, `apply`/`open`/`close`/`forward` завершаются ошибкой, а действующие
+правила и `/etc/nftables.conf` не изменяются.
+
+Закрыть порт, который сейчас используется SSH, командой `close` нельзя:
+скрипт откажет и предложит сначала перевести SSH на другой порт. После смены
+порта SSH новый порт нужно открыть, а старый можно закрыть.
+
+## Проброс портов через NAT в Incus
+
+Скрипт создаёт DNAT-правило в собственной таблице `inet debian13_settings`:
+трафик на внешнем интерфейсе и внешнем порту перенаправляется на IPv4-адрес и
+порт внутри сети Incus. Правила Incus не переписываются.
+
+```bash
+# TCP: внешний 8080 -> 10.10.0.25:80
+sudo bash debian13-nftables-settings.sh forward add tcp 8080 10.10.0.25:80
+
+# UDP с явным внешним интерфейсом
+sudo bash debian13-nftables-settings.sh forward add udp 51820 10.10.0.30:51820 --iface eth0
+
+# Список и удаление
+sudo bash debian13-nftables-settings.sh forward list
+sudo bash debian13-nftables-settings.sh forward del tcp 8080
+```
+
+Если `--iface` не указан, используется интерфейс маршрута по умолчанию
+(`default route`). При нескольких маршрутах укажите внешний интерфейс явно.
+Поддерживается IPv4-адрес назначения; внутренний IP контейнера можно посмотреть
+через `sudo incus list`.
+
+Для проброса должны выполняться условия:
+
+- контейнер или ВМ Incus запущен и имеет указанный IPv4-адрес;
+- на хосте включён forwarding (его включает Incus) и есть маршрут до внутренней
+  сети;
+- внешний порт разрешён у провайдера или в security group;
+- в таблице `inet debian13_settings` цепочка `forward` пропускает трафик через
+  интерфейсы Incus: `incusbr*`, `veth*`, `tap*`.
+
+## Правила безопасности
+
+Правила безопасности входят в таблицу `inet debian13_settings` и применяются
+при каждом `apply`, а также при `open`, `close`, `forward add/del`:
+
+- входящий и forwarded-трафик по умолчанию отбрасывается (`policy drop`);
+- разрешены `loopback`, `established,related`, служебные ICMP/ICMPv6-ошибки,
+  NDP и Router Advertisement;
+- отбрасывается source spoofing с `127.0.0.0/8` и `::1`, пришедший не с
+  `loopback`;
+- отбрасываются invalid-пакеты conntrack и некорректные TCP-флаги (NULL, XMAS,
+  SYN+FIN, SYN+RST);
+- ICMP и ICMPv6 echo-request ограничиваются до 5 запросов/сек (burst 10);
+- DHCPv4/DHCPv6-клиент на хосте и DHCP/DNS от мостов Incus разрешены;
+- исходящий трафик не ограничивается;
+- forwarded-трафик разрешён только через интерфейсы Incus (`incusbr*`, `veth*`,
+  `tap*`), остальной forwarding отбрасывается.
+
+Таблица Incus `inet incus` не изменяется.
+
+## CLI-команды
+
+```text
+open <port>[/tcp|udp] [tcp|udp]    Открыть входящий порт
+close <port>[/tcp|udp] [tcp|udp]   Закрыть входящий порт
+ports                              Показать все разрешённые входящие порты
+forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE]
+forward del <tcp|udp> <внешний_порт> [--iface IFACE]
+forward list
+apply                              Применить сохранённые настройки и security
+security                           Применить правила безопасности
+status                             Показать состояние таблицы, портов и пробросов
+menu, interactive                  Открыть интерактивное меню
+```
+
+## Применение и состояние
+
+При каждом изменении скрипт:
+
+1. формирует `/etc/nftables.conf` из текущего состояния;
+2. проверяет конфигурацию через `nft -c -f`;
+3. проверяет, что все текущие SSH-порты открыты;
+4. сохраняет резервную копию прежнего `/etc/nftables.conf`;
+5. атомарно применяет правила через `nft -f`;
+6. включает `nftables.service` в автозагрузку.
+
+Файлы состояния:
+
+- `/etc/debian13-nftables-settings/ports.conf` — все разрешённые TCP/UDP-порты;
+- `/etc/debian13-nftables-settings/forwards.conf` — DNAT-пробросы;
+- `/etc/debian13-nftables-settings/initialized` — отметка первичной инициализации;
+- `/etc/debian13-nftables-settings/nftables.conf.backup` — предыдущий конфиг;
+- `/etc/nftables.conf` — управляемый конфиг nftables;
+- таблица `inet debian13_settings` — активные правила.
+
+## Проверка
+
+```bash
+sudo bash debian13-nftables-settings.sh status
+sudo nft list table inet debian13_settings
+sudo nft list table inet incus
+sudo nft -c -f /etc/nftables.conf
+sudo ss -lntup
+```
+
+После перезагрузки `nftables.service` загружает `/etc/nftables.conf` с таблицей
+`inet debian13_settings` и тем же списком портов.
+
+## Ограничения
+
+- DNAT-проброс поддерживает IPv4-адрес назначения.
+- Скрипт управляет `/etc/nftables.conf` единолично; не используйте одновременно
+  другой генератор правил для того же файла.
+- Текущий SSH-порт нельзя закрыть через `close`, пока SSH слушает этот порт.
+- Для NAT-проброса нужны forwarding и маршрут до целевого IP; скрипт не
+  настраивает маршрутизацию и не меняет правила Incus.
+
+## Лицензия
+
+Проект распространяется по лицензии [MIT](./LICENSE).
