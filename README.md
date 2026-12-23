@@ -23,7 +23,7 @@ Incus и умеренные правила безопасности сервер
 ## Требования
 
 - Debian 13 (`trixie`), systemd, root;
-- `nftables` и `iproute2` (`nft`, `ip`, `ss`);
+- `nftables`, `iproute2` (`nft`, `ip`, `ss`) и `util-linux` (`flock`);
 - для NAT-проброса — установленный и запущенный Incus с включённым forwarding;
 - `openssh-server` (`sshd`/`ssh.socket`): скрипт отказывается применять
   правила, если не может определить текущие SSH-порты.
@@ -190,10 +190,13 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 
 Таблица Incus `inet incus` не изменяется.
 
-Важно: не используйте `systemctl stop nftables` или `systemctl restart nftables`
-для обновления правил — штатный unit Debian может выполнить `nft flush ruleset`
-и удалить таблицу `inet incus`. Используйте `apply` (он загружает только
-`inet debian13_settings`) или `systemctl reload nftables`.
+При первом применении скрипт создаёт systemd drop-in
+`/etc/systemd/system/nftables.service.d/10-debian13-nftables-settings.conf`.
+Он заменяет штатный `ExecStop` (который делает `nft flush ruleset` и мог бы
+удалить `inet incus`) на удаление только `inet debian13_settings`. Поэтому
+`systemctl stop/restart nftables` больше не затрагивает таблицу Incus. Если
+drop-in с таким именем уже существует и не принадлежит скрипту, он не
+перезаписывается — выводится предупреждение.
 
 ## CLI-команды
 
@@ -208,7 +211,21 @@ apply                              Применить сохранённые н�
 security                           Применить правила безопасности
 status                             Показать состояние таблицы, портов и пробросов
 menu, interactive                  Открыть интерактивное меню
+
+Глобальный флаг перед командой (также поддерживается после apply/security/close
+или в forward add):
+  --force-ssh, --force               Отключить SSH-защиту (аварийный режим)
 ```
+
+`--force-ssh` отключает только проверку SSH-порта при применении, запрет
+закрытия текущего SSH-порта и запрет DNAT на SSH-порт. Проверка синтаксиса
+`nft -c` остаётся обязательной. Используйте флаг только при доступе через
+консоль провайдера: без SSH-порта можно потерять удалённый доступ.
+
+Мутирующие команды (`open`, `close`, `forward add/del`, `apply`, `security`,
+`menu`) берут блокировку `flock` на `/run/debian13-nftables-settings.lock`.
+Второй экземпляр завершится с ошибкой, не изменив состояние. Команды чтения
+(`ports`, `status`, `forward list`) блокировку не берут.
 
 ## Применение и состояние
 
@@ -219,7 +236,8 @@ menu, interactive                  Открыть интерактивное м�
 3. проверяет, что все текущие SSH-порты открыты;
 4. сохраняет резервную копию прежнего `/etc/nftables.conf`;
 5. атомарно применяет правила через `nft -f`;
-6. включает `nftables.service` в автозагрузку.
+6. при необходимости устанавливает systemd drop-in для безопасного
+   `ExecStop` и включает `nftables.service` в автозагрузку.
 
 Файлы состояния:
 

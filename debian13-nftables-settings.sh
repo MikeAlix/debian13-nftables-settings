@@ -11,13 +11,15 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.3.1"
+SCRIPT_VERSION="2.4.0"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
 FORWARDS_FILE="${STATE_DIR}/forwards.conf"
 NFT_CONFIG="/etc/nftables.conf"
 INIT_MARKER="${STATE_DIR}/initialized"
+LOCK_FILE="/run/debian13-nftables-settings.lock"
+FORCE_SSH=0
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -38,6 +40,7 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
 Использование:
   sudo bash debian13-nftables-settings.sh                 # интерактивное меню
   sudo bash debian13-nftables-settings.sh <команда> ...   # CLI для автоматизации
+  sudo bash debian13-nftables-settings.sh --force-ssh <команда> ... # обойти SSH-защиту
 
 Интерактивный режим:
   menu, interactive                   Открыть меню (также без аргументов)
@@ -51,6 +54,7 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE] [--comment "Текст"]
   forward del <tcp|udp> <внешний_порт> [--iface IFACE]
   forward list
+  --force-ssh, --force            Отключить SSH-защиту (аварийный режим)
 
 Настройки и безопасность:
   apply       Применить сохранённые порты, пробросы и правила безопасности
@@ -78,6 +82,9 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
     всем списком разрешённых портов.
   - Таблица Incus inet incus не изменяется. Для проброса нужен включённый
     forwarding и доступный маршрут до внутреннего IP Incus.
+  - --force-ssh отключает только проверки SSH-порта (применение без SSH-порта,
+    закрытие SSH-порта, DNAT на SSH-порт). Синтаксис nft -c проверяется всегда.
+    Используйте только при доступе через консоль провайдера.
   - Внешний интерфейс для проброса определяется по default route; при
     нескольких маршрутах укажите его в меню или через --iface.
 EOF
@@ -89,6 +96,59 @@ require_root() {
 
 require_nft() {
   command -v nft >/dev/null 2>&1 || die "Команда nft не найдена (пакет nftables)."
+}
+
+acquire_lock() {
+  require_root
+  command -v flock >/dev/null 2>&1 || die "Команда flock не найдена (пакет util-linux)."
+  local lock_dir
+  lock_dir=$(dirname "$LOCK_FILE")
+  [[ -d "$lock_dir" ]] || mkdir -p "$lock_dir" || die "Не удалось создать ${lock_dir}"
+  exec 9>"$LOCK_FILE" || die "Не удалось открыть lock-файл ${LOCK_FILE}"
+  if ! flock -n 9; then
+    exec 9>&- 2>/dev/null || true
+    die "Уже выполняется другой экземпляр debian13-nftables-settings (lock ${LOCK_FILE})."
+  fi
+}
+
+configure_nftables_service_override() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  [[ -d /run/systemd/system ]] || return 0
+  local dropin_dir="/etc/systemd/system/nftables.service.d"
+  local dropin="${dropin_dir}/10-debian13-nftables-settings.conf"
+  local tmp
+  mkdir -p "$dropin_dir" || { warn "Не удалось создать ${dropin_dir}"; return 1; }
+  chmod 755 "$dropin_dir" 2>/dev/null || true
+  if [[ -f "$dropin" ]]; then
+    if ! grep -qF '# Managed by debian13-nftables-settings.sh' "$dropin" 2>/dev/null; then
+      warn "Файл ${dropin} уже существует и не управляется скриптом — не изменяю."
+      return 1
+    fi
+    if grep -qF 'ExecStop=-/usr/sbin/nft delete table inet debian13_settings' "$dropin" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  tmp=$(mktemp "${dropin_dir}/.debian13-settings.XXXXXX") \
+    || { warn "Не удалось создать временный drop-in для nftables.service"; return 1; }
+  if ! cat > "$tmp" <<'EOF'
+# Managed by debian13-nftables-settings.sh
+[Service]
+ExecStop=
+ExecStop=-/usr/sbin/nft delete table inet debian13_settings
+EOF
+  then
+    rm -f "$tmp"
+    warn "Не удалось записать drop-in для nftables.service"
+    return 1
+  fi
+  chmod 644 "$tmp" || { rm -f "$tmp"; warn "Не удалось выставить права на drop-in"; return 1; }
+  mv -f "$tmp" "$dropin" || { rm -f "$tmp"; warn "Не удалось установить ${dropin}"; return 1; }
+  if ! systemctl daemon-reload >/dev/null 2>&1; then
+    warn "Не удалось выполнить systemctl daemon-reload после установки drop-in"
+    return 1
+  fi
+  ok "systemd: nftables.service больше не делает flush ruleset при stop/restart"
+  return 0
 }
 
 legacy_table_present() {
@@ -299,6 +359,7 @@ ensure_ready() {
   initialize_ports_once
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable nftables.service >/dev/null 2>&1 || warn "Не удалось включить nftables.service в автозагрузку"
+    configure_nftables_service_override || true
   fi
 }
 
@@ -513,7 +574,9 @@ apply_settings() {
     warn "net.ipv4.ip_forward=0 — DNAT-пробросы не будут работать, пока forwarding не включён."
   fi
 
-  if ! ssh_ports_allowed; then
+  if [[ "$FORCE_SSH" == "1" ]]; then
+    warn "--force-ssh: проверка наличия SSH-портов в разрешённом списке отключена."
+  elif ! ssh_ports_allowed; then
     warn "Конфигурация не применена: текущий SSH-порт должен оставаться открытым. Откройте SSH-порт и повторите."
     return 1
   fi
@@ -603,15 +666,19 @@ cmd_close() {
   ensure_ready
   load_ports
   if [[ "$PROTO" == "tcp" ]]; then
-    local ssh_port detected=0
-    while IFS= read -r ssh_port; do
-      detected=1
-      if [[ -n "$ssh_port" && "$ssh_port" == "$PORT" ]]; then
-        die "Порт ${PORT}/tcp используется текущим SSH. Сначала переведите SSH на другой порт — закрытие этого порта заблокирует сервер."
+    if [[ "$FORCE_SSH" == "1" ]]; then
+      warn "--force-ssh: защита от закрытия SSH-порта отключена."
+    else
+      local ssh_port detected=0
+      while IFS= read -r ssh_port; do
+        detected=1
+        if [[ -n "$ssh_port" && "$ssh_port" == "$PORT" ]]; then
+          die "Порт ${PORT}/tcp используется текущим SSH. Сначала переведите SSH на другой порт — закрытие этого порта заблокирует сервер."
+        fi
+      done < <(current_ssh_ports)
+      if [[ "$detected" != "1" ]]; then
+        die "Не удалось определить текущие SSH-порты — не могу безопасно закрыть порт ${PORT}/tcp."
       fi
-    done < <(current_ssh_ports)
-    if [[ "$detected" != "1" ]]; then
-      die "Не удалось определить текущие SSH-порты — не могу безопасно закрыть порт ${PORT}/tcp."
     fi
   fi
   local entry="${PROTO} ${PORT}" found=0 item
@@ -676,6 +743,7 @@ cmd_forward_add() {
       --iface=*) iface="${1#*=}"; shift ;;
       --comment|-c) [[ $# -ge 2 ]] || die "--comment требует текст"; comment="$2"; shift 2 ;;
       --comment=*) comment="${1#*=}"; shift ;;
+      --force-ssh|--force) FORCE_SSH=1; shift ;;
       -*) die "Неизвестная опция: $1" ;;
       *) pos+=("$1"); shift ;;
     esac
@@ -704,7 +772,7 @@ cmd_forward_add() {
   ensure_ready
   load_forwards
   load_ports
-  if [[ "$proto" == "tcp" ]]; then
+  if [[ "$proto" == "tcp" && "$FORCE_SSH" != "1" ]]; then
     local ssh_port
     while IFS= read -r ssh_port; do
       [[ -n "$ssh_port" ]] || continue
@@ -712,6 +780,8 @@ cmd_forward_add() {
         die "Внешний порт ${ext_port}/tcp используется текущим SSH. Проброс перехватит SSH-трафик на ${iface} и заблокирует доступ к серверу."
       fi
     done < <(current_ssh_ports)
+  elif [[ "$proto" == "tcp" ]]; then
+    warn "--force-ssh: проверка конфликта DNAT с SSH-портом отключена."
   fi
   if [[ " ${PORTS[*]:-} " == *" ${proto} ${ext_port} "* ]]; then
     warn "Порт ${ext_port}/${proto} уже открыт на хосте: DNAT на ${iface} будет перехватывать входящий трафик до локальной службы."
@@ -1029,10 +1099,19 @@ EOF
 }
 
 main() {
-  local command="${1:-}"
+  local command=""
+  while [[ $# -gt 0 ]]; do
+    case "${1:-}" in
+      --force-ssh|--force) FORCE_SSH=1; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  command="${1:-}"
   case "$command" in
     "")
       if [[ -t 0 && -t 1 ]]; then
+        acquire_lock
         interactive_menu
       else
         usage >&2
@@ -1050,14 +1129,51 @@ main() {
     menu|interactive)
       shift
       [[ $# -eq 0 ]] || die "Команда ${command} не принимает аргументы"
+      acquire_lock
       interactive_menu
       ;;
-    open) shift; cmd_open "$@" ;;
-    close) shift; cmd_close "$@" ;;
+    open)
+      shift
+      acquire_lock
+      cmd_open "$@"
+      ;;
+    close)
+      shift
+      local -a close_args=()
+      for arg in "$@"; do
+        case "$arg" in
+          --force-ssh|--force) FORCE_SSH=1 ;;
+          *) close_args+=("$arg") ;;
+        esac
+      done
+      acquire_lock
+      cmd_close "${close_args[@]}"
+      ;;
     ports) shift; [[ $# -eq 0 ]] || die "Команда ports не принимает аргументы"; cmd_ports ;;
-    forward) shift; cmd_forward "$@" ;;
-    apply) shift; [[ $# -eq 0 ]] || die "Команда apply не принимает аргументы"; apply_settings ;;
-    security) shift; [[ $# -eq 0 ]] || die "Команда security не принимает аргументы"; apply_settings; ok "security: правила безопасности включены" ;;
+    forward)
+      shift
+      case "${1:-}" in
+        add|del|delete|remove) acquire_lock ;;
+      esac
+      cmd_forward "$@"
+      ;;
+    apply|security)
+      local cmd_name="$command"
+      shift
+      local -a app_args=()
+      for arg in "$@"; do
+        case "$arg" in
+          --force-ssh|--force) FORCE_SSH=1 ;;
+          *) app_args+=("$arg") ;;
+        esac
+      done
+      [[ ${#app_args[@]} -eq 0 ]] || die "Команда ${cmd_name} не принимает аргументы"
+      acquire_lock
+      apply_settings || exit 1
+      if [[ "$cmd_name" == "security" ]]; then
+        ok "security: правила безопасности включены"
+      fi
+      ;;
     status) shift; [[ $# -eq 0 ]] || die "Команда status не принимает аргументы"; cmd_status ;;
     *) die "Неизвестная команда: ${command} (см. --help)" ;;
   esac
