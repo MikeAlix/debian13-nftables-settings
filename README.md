@@ -49,7 +49,8 @@ sudo bash debian13-nftables-settings.sh
   0) Выход
 ```
 
-Выберите номер, после чего скрипт запросит данные: порт, протокол, IP:порт
+Выберите номер, после чего скрипт запросит данные: порт(ы) (можно через запятую
+и диапазон, например `80,443,8444-8452`), протокол, IP:порт
 назначения, внешний интерфейс, а для проброса — необязательный комментарий.
 Некорректный ввод не завершает скрипт — он попросит повторить. После действия
 меню остаётся открытым.
@@ -104,10 +105,27 @@ sudo bash debian13-nftables-settings.sh open 8080
 sudo bash debian13-nftables-settings.sh open 443/tcp
 sudo bash debian13-nftables-settings.sh open 51820/udp
 
+# Список портов через запятую и диапазон — всё TCP по умолчанию
+sudo bash debian13-nftables-settings.sh open 80,443,8444-8452
+
+# Общий протокол для всего списка
+sudo bash debian13-nftables-settings.sh open 80,443,8444-8452 udp
+
+# Смешанный список: у каждого порта свой протокол
+sudo bash debian13-nftables-settings.sh open '80/tcp,443/tcp,51820/udp'
+
 # Закрыть любой порт из списка
 sudo bash debian13-nftables-settings.sh close 8080
 sudo bash debian13-nftables-settings.sh close 51820/udp
+
+# Закрыть несколько портов/диапазон одной командой
+sudo bash debian13-nftables-settings.sh close 80,443,8444-8452
 ```
+
+В интерактивном меню поле порта тоже принимает список через запятую и
+диапазоны (`80,443,8444-8452`); протокол выбирается следующим вопросом.
+Диапазоны разворачиваются в отдельные порты в `ports.conf`, поэтому
+`8444-8452` превращается в девять записей `tcp 8444` … `tcp 8452`.
 
 ### Защита SSH
 
@@ -201,8 +219,8 @@ drop-in с таким именем уже существует и не прин�
 ## CLI-команды
 
 ```text
-open <port>[/tcp|udp] [tcp|udp]    Открыть входящий порт
-close <port>[/tcp|udp] [tcp|udp]   Закрыть входящий порт
+open <ports>[/tcp|udp] [tcp|udp]   Открыть входящие порты (список через запятую и диапазоны)
+close <ports>[/tcp|udp] [tcp|udp]  Закрыть входящие порты (список через запятую и диапазоны)
 ports                              Показать все разрешённые входящие порты
 forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE] [--comment "Текст"]
 forward del <tcp|udp> <внешний_порт> [--iface IFACE]

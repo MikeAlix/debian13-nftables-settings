@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.4.0"
+SCRIPT_VERSION="2.5.0"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -46,8 +46,8 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   menu, interactive                   Открыть меню (также без аргументов)
 
 Порты:
-  open <port>[/tcp|udp] [tcp|udp]    Открыть входящий порт (по умолчанию tcp)
-  close <port>[/tcp|udp] [tcp|udp]   Закрыть входящий порт
+  open <ports>[/tcp|udp] [tcp|udp]   Открыть входящие порты (список через запятую и диапазоны)
+  close <ports>[/tcp|udp] [tcp|udp]  Закрыть входящие порты (список через запятую и диапазоны)
   ports                              Показать все разрешённые входящие порты
 
 Проброс портов (DNAT, IPv4):
@@ -66,6 +66,9 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   sudo bash debian13-nftables-settings.sh open 8080
   sudo bash debian13-nftables-settings.sh open 443/tcp
   sudo bash debian13-nftables-settings.sh open 51820/udp
+  sudo bash debian13-nftables-settings.sh open 80,443,8444-8452
+  sudo bash debian13-nftables-settings.sh open '80,443,8444-8452' tcp
+  sudo bash debian13-nftables-settings.sh open '80/tcp,443/tcp,51820/udp'
   sudo bash debian13-nftables-settings.sh close 8080
   sudo bash debian13-nftables-settings.sh forward add tcp 8080 10.10.0.25:80
   sudo bash debian13-nftables-settings.sh forward add tcp 2324 10.69.26.227:2325 --iface ens3 --comment "Веб-сервис контейнера"
@@ -426,29 +429,57 @@ save_forwards() {
   mv -f "$tmp" "$FORWARDS_FILE"
 }
 
-parse_port_command() {
-  [[ $# -ge 1 && $# -le 2 ]] || die "Укажите порт: <port>[/tcp|udp] [tcp|udp]."
-  local spec="$1" extra="${2:-}" p="" inproto=""
-  PROTO=""
+parse_port_list() {
+  # Порт(ы): 80,443,8444-8452,51820/udp; опционально общий протокол вторым аргументом.
+  [[ $# -ge 1 && $# -le 2 ]] || die "Укажите порт(ы): <port>[-<port>][/tcp|udp],... [tcp|udp]."
+  local spec="$1" extra="${2:-}" token p inproto proto start end n key
+  local -a tokens=() result=()
+  local -A seen=()
+  PARSED_PORTS=()
   if [[ -n "$extra" ]]; then
     extra="${extra,,}"
     validate_proto "$extra" || die "Протокол должен быть tcp или udp: ${extra}"
-    PROTO="$extra"
   fi
-  if [[ "$spec" == */* ]]; then
-    p="${spec%%/*}"
-    inproto="${spec#*/}"
-    inproto="${inproto,,}"
-    validate_proto "$inproto" || die "Протокол должен быть tcp или udp: ${inproto}"
-    if [[ -n "$PROTO" && "$PROTO" != "$inproto" ]]; then
-      die "Протокол указан дважды и не совпадает: ${spec} и ${extra}"
+  [[ -n "$spec" ]] || die "Пустой список портов."
+  IFS=',' read -r -a tokens <<< "$spec"
+  for token in "${tokens[@]}"; do
+    token="${token//[[:space:]]/}"
+    [[ -n "$token" ]] || die "Пустой элемент в списке портов: ${spec}"
+    proto="$extra"
+    p="$token"
+    if [[ "$token" == */* ]]; then
+      p="${token%%/*}"
+      inproto="${token#*/}"
+      inproto="${inproto,,}"
+      validate_proto "$inproto" || die "Протокол должен быть tcp или udp: ${inproto}"
+      if [[ -n "$extra" && "$extra" != "$inproto" ]]; then
+        die "Протокол указан дважды и не совпадает: ${token} и ${extra}"
+      fi
+      proto="$inproto"
     fi
-    PROTO="$inproto"
-  else
-    p="$spec"
-  fi
-  [[ -n "$PROTO" ]] || PROTO="tcp"
-  PORT=$(normalize_port "$p") || die "Некорректный порт: ${p} (ожидается 1..65535)"
+    [[ -n "$proto" ]] || proto="tcp"
+    if [[ "$p" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+      start=$(normalize_port "${BASH_REMATCH[1]}") || die "Некорректный порт в диапазоне: ${p}"
+      end=$(normalize_port "${BASH_REMATCH[2]}") || die "Некорректный порт в диапазоне: ${p}"
+      (( start <= end )) || die "Диапазон портов задан наоборот: ${p}"
+      for (( n=start; n<=end; n++ )); do
+        key="${proto} ${n}"
+        if [[ -z "${seen[$key]:-}" ]]; then
+          seen["$key"]=1
+          result+=("$key")
+        fi
+      done
+    else
+      p=$(normalize_port "$p") || die "Некорректный порт: ${p} (ожидается 1..65535)"
+      key="${proto} ${p}"
+      if [[ -z "${seen[$key]:-}" ]]; then
+        seen["$key"]=1
+        result+=("$key")
+      fi
+    fi
+  done
+  (( ${#result[@]} > 0 )) || die "Не указаны порты."
+  PARSED_PORTS=("${result[@]}")
 }
 
 generate_settings_file() {
@@ -634,68 +665,105 @@ apply_settings() {
 }
 
 cmd_open() {
-  parse_port_command "$@"
+  parse_port_list "$@"
   ensure_ready
   load_ports
-  local entry="${PROTO} ${PORT}" found=0 item
-  local -a old_ports=()
-  for item in "${PORTS[@]:-}"; do
-    if [[ "$item" == "$entry" ]]; then found=1; break; fi
+  local entry item proto port found=0 labels="" already_labels=""
+  local -a old_ports=("${PORTS[@]}")
+  local -a new_entries=() already_entries=()
+  for entry in "${PARSED_PORTS[@]}"; do
+    found=0
+    for item in "${PORTS[@]:-}"; do
+      if [[ "$item" == "$entry" ]]; then found=1; break; fi
+    done
+    if [[ "$found" == "0" ]]; then
+      PORTS+=("$entry")
+      new_entries+=("$entry")
+    else
+      already_entries+=("$entry")
+    fi
   done
-  if [[ "$found" == "0" ]]; then
-    old_ports=("${PORTS[@]}")
-    PORTS+=("$entry")
+  if (( ${#new_entries[@]} > 0 )); then
     save_ports || die "Не удалось сохранить список портов"
   fi
   if ! apply_settings; then
-    if [[ "$found" == "0" ]]; then
+    if (( ${#new_entries[@]} > 0 )); then
       PORTS=("${old_ports[@]}")
       save_ports || warn "Не удалось восстановить список портов"
     fi
     die "Не удалось применить настройки; изменения отменены"
   fi
-  if [[ "$found" == "1" ]]; then
-    ok "Порт ${PORT}/${PROTO} уже открыт"
-  else
-    ok "Порт ${PORT}/${PROTO} открыт"
+  for entry in "${new_entries[@]}"; do
+    read -r proto port <<< "$entry"
+    labels="${labels:+${labels}, }${port}/${proto}"
+  done
+  if (( ${#new_entries[@]} > 0 )); then
+    ok "Открыты порты: ${labels}"
+  fi
+  for entry in "${already_entries[@]}"; do
+    read -r proto port <<< "$entry"
+    already_labels="${already_labels:+${already_labels}, }${port}/${proto}"
+  done
+  if (( ${#already_entries[@]} > 0 )); then
+    ok "Уже были открыты: ${already_labels}"
   fi
 }
 
 cmd_close() {
-  parse_port_command "$@"
+  parse_port_list "$@"
   ensure_ready
   load_ports
-  if [[ "$PROTO" == "tcp" ]]; then
+  local entry item proto port found=0 labels="" absent_labels="" has_tcp=0 ssh_port
+  local -a next=() removed=() absent=()
+  local -a old_ports=("${PORTS[@]}")
+  for entry in "${PARSED_PORTS[@]}"; do
+    proto="${entry%% *}"
+    if [[ "$proto" == "tcp" ]]; then has_tcp=1; break; fi
+  done
+  if [[ "$has_tcp" == "1" ]]; then
     if [[ "$FORCE_SSH" == "1" ]]; then
-      warn "--force-ssh: защита от закрытия SSH-порта отключена."
+      warn "--force-ssh: защита от закрытия SSH-портов отключена."
     else
-      local ssh_port detected=0
+      local detected=0
       while IFS= read -r ssh_port; do
+        [[ -n "$ssh_port" ]] || continue
         detected=1
-        if [[ -n "$ssh_port" && "$ssh_port" == "$PORT" ]]; then
-          die "Порт ${PORT}/tcp используется текущим SSH. Сначала переведите SSH на другой порт — закрытие этого порта заблокирует сервер."
-        fi
+        for entry in "${PARSED_PORTS[@]}"; do
+          proto="${entry%% *}"
+          port="${entry##* }"
+          if [[ "$proto" == "tcp" && "$ssh_port" == "$port" ]]; then
+            die "Порт ${port}/tcp используется текущим SSH. Сначала переведите SSH на другой порт — закрытие этого порта заблокирует сервер."
+          fi
+        done
       done < <(current_ssh_ports)
       if [[ "$detected" != "1" ]]; then
-        die "Не удалось определить текущие SSH-порты — не могу безопасно закрыть порт ${PORT}/tcp."
+        die "Не удалось определить текущие SSH-порты — не могу безопасно закрыть TCP-порты."
       fi
     fi
   fi
-  local entry="${PROTO} ${PORT}" found=0 item
-  local -a next=() old_ports=()
   for item in "${PORTS[@]:-}"; do
     [[ -n "$item" ]] || continue
-    if [[ "$item" == "$entry" ]]; then
-      found=1
+    found=0
+    for entry in "${PARSED_PORTS[@]}"; do
+      if [[ "$item" == "$entry" ]]; then found=1; break; fi
+    done
+    if [[ "$found" == "1" ]]; then
+      removed+=("$item")
     else
       next+=("$item")
     fi
   done
-  if [[ "$found" == "0" ]]; then
-    info "Порт ${PORT}/${PROTO} не открыт."
+  if (( ${#removed[@]} == 0 )); then
+    info "Указанные порты не открыты."
     return 0
   fi
-  old_ports=("${PORTS[@]}")
+  for entry in "${PARSED_PORTS[@]}"; do
+    found=0
+    for item in "${removed[@]}"; do
+      if [[ "$item" == "$entry" ]]; then found=1; break; fi
+    done
+    if [[ "$found" == "0" ]]; then absent+=("$entry"); fi
+  done
   if (( ${#next[@]} > 0 )); then PORTS=("${next[@]}"); else PORTS=(); fi
   save_ports || die "Не удалось сохранить список портов"
   if ! apply_settings; then
@@ -703,7 +771,18 @@ cmd_close() {
     save_ports || warn "Не удалось восстановить список портов"
     die "Не удалось применить настройки; изменения отменены"
   fi
-  ok "Порт ${PORT}/${PROTO} закрыт"
+  for entry in "${removed[@]}"; do
+    read -r proto port <<< "$entry"
+    labels="${labels:+${labels}, }${port}/${proto}"
+  done
+  ok "Закрыты порты: ${labels}"
+  for entry in "${absent[@]}"; do
+    read -r proto port <<< "$entry"
+    absent_labels="${absent_labels:+${absent_labels}, }${port}/${proto}"
+  done
+  if (( ${#absent[@]} > 0 )); then
+    info "Не были открыты: ${absent_labels}"
+  fi
 }
 
 cmd_ports() {
@@ -951,6 +1030,18 @@ prompt_port_interactive() {
   done
 }
 
+prompt_port_list_interactive() {
+  local prompt="$1" answer
+  while true; do
+    answer=$(prompt_value "$prompt") || return 1
+    if [[ -n "$answer" ]] && ( parse_port_list "$answer" >/dev/null 2>&1 ); then
+      printf '%s' "$answer"
+      return 0
+    fi
+    warn "Введите порт(ы) через запятую и/или диапазон: например 80,443,8444-8452 или 51820/udp."
+  done
+}
+
 prompt_proto_interactive() {
   local answer
   while true; do
@@ -1005,18 +1096,18 @@ prompt_iface_interactive() {
 }
 
 menu_open_port() {
-  local port proto
-  port=$(prompt_port_interactive "Порт") || return 1
+  local ports proto
+  ports=$(prompt_port_list_interactive "Порты (через запятую; диапазон 8444-8452)") || return 1
   proto=$(prompt_proto_interactive) || return 1
-  ( cmd_open "$port" "$proto" )
+  ( cmd_open "$ports" "$proto" )
 }
 
 menu_close_port() {
-  local port proto
+  local ports proto
   ( cmd_ports )
-  port=$(prompt_port_interactive "Какой порт закрыть") || return 1
+  ports=$(prompt_port_list_interactive "Какие порты закрыть (через запятую; диапазон)") || return 1
   proto=$(prompt_proto_interactive) || return 1
-  ( cmd_close "$port" "$proto" )
+  ( cmd_close "$ports" "$proto" )
 }
 
 menu_add_forward() {
