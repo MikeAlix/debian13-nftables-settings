@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -413,13 +413,16 @@ EOF
         tcp flags & (fin|syn) == (fin|syn) drop
         tcp flags & (syn|rst) == (syn|rst) drop
 
-        # Ограничиваем ICMP ping, не затрагивая важные ICMP-ошибки и NDP/RA.
-        icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
-        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
-        icmp type echo-request limit rate 5/second burst 10 packets accept
-        icmp type echo-request drop
+        # Весь ICMPv6 нужен для IPv6: ошибки, NDP (RS/RA), MLD.
+        # echo-request ограничиваем, остальные типы принимаем.
         icmpv6 type echo-request limit rate 5/second burst 10 packets accept
         icmpv6 type echo-request drop
+        icmpv6 accept
+
+        # IPv4: важные ICMP-ошибки и ping с ограничением.
+        icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        icmp type echo-request limit rate 5/second burst 10 packets accept
+        icmp type echo-request drop
 
         # DHCPv4/DHCPv6-клиент на этом хосте.
         udp sport 67 udp dport 68 accept

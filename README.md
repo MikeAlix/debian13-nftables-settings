@@ -167,8 +167,9 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 при каждом `apply`, а также при `open`, `close`, `forward add/del`:
 
 - входящий и forwarded-трафик по умолчанию отбрасывается (`policy drop`);
-- разрешены `loopback`, `established,related`, служебные ICMP/ICMPv6-ошибки,
-  NDP и Router Advertisement;
+- разрешены `loopback`, `established,related`, служебные ICMP-ошибки и весь
+  ICMPv6 (ошибки, NDP, Router Solicitation/Advertisement, MLD) — это нужно
+  для SLAAC и получения IPv6-адресов;
 - отбрасывается source spoofing с `127.0.0.0/8` и `::1`, пришедший не с
   `loopback`;
 - отбрасываются invalid-пакеты conntrack и некорректные TCP-флаги (NULL, XMAS,
