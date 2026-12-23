@@ -109,7 +109,7 @@ acquire_lock() {
   [[ -d "$lock_dir" ]] || mkdir -p "$lock_dir" || die "Не удалось создать ${lock_dir}"
   exec 9>"$LOCK_FILE" || die "Не удалось открыть lock-файл ${LOCK_FILE}"
   if ! flock -n 9; then
-    exec 9>&- 2>/dev/null || true
+    exec 9>&- || true
     die "Уже выполняется другой экземпляр debian13-nftables-settings (lock ${LOCK_FILE})."
   fi
 }
@@ -252,6 +252,12 @@ ssh_ports_allowed() {
   while IFS= read -r ssh_port; do
     [[ -n "$ssh_port" ]] || continue
     detected=1
+    for item in "${FORWARDS[@]}"; do
+      if [[ "$item" == "tcp ${ssh_port} "* ]]; then
+        warn "SSH: сохранённый проброс перехватывает ${ssh_port}/tcp. Проверьте forward list."
+        return 1
+      fi
+    done
     found=0
     for item in "${PORTS[@]:-}"; do
       if [[ "$item" == "tcp ${ssh_port}" ]]; then
@@ -360,17 +366,13 @@ ensure_ready() {
   [[ -f "$FORWARDS_FILE" ]] || : >> "$FORWARDS_FILE" || die "Не удалось создать ${FORWARDS_FILE}"
   chmod 600 "$PORTS_FILE" "$FORWARDS_FILE" || die "Не удалось выставить права на файлы состояния"
   initialize_ports_once
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable nftables.service >/dev/null 2>&1 || warn "Не удалось включить nftables.service в автозагрузку"
-    configure_nftables_service_override || true
-  fi
 }
 
 load_ports() {
   PORTS=()
   local proto port normalized entry
   [[ -f "$PORTS_FILE" ]] || return 0
-  while read -r proto port; do
+  while read -r proto port || [[ -n "$proto" ]]; do
     if [[ -z "$proto" && -z "$port" ]]; then continue; fi
     if validate_proto "$proto" && normalized=$(normalize_port "$port"); then
       entry="${proto} ${normalized}"
@@ -398,7 +400,7 @@ load_forwards() {
   FORWARDS=()
   local proto ext_port iface target_ip target_port comment ep tp
   [[ -f "$FORWARDS_FILE" ]] || return 0
-  while read -r proto ext_port iface target_ip target_port comment; do
+  while read -r proto ext_port iface target_ip target_port comment || [[ -n "$proto" ]]; do
     if [[ -z "$proto" && -z "$ext_port" && -z "$iface" && -z "$target_ip" && -z "$target_port" ]]; then
       continue
     fi
@@ -441,8 +443,10 @@ parse_port_list() {
     validate_proto "$extra" || die "Протокол должен быть tcp или udp: ${extra}"
   fi
   [[ -n "$spec" ]] || die "Пустой список портов."
+  [[ "$spec" != *, && "$spec" != *$'\n'* && "$spec" != *$'\r'* ]] || die "Некорректный список портов."
   IFS=',' read -r -a tokens <<< "$spec"
   for token in "${tokens[@]}"; do
+    [[ ! "$token" =~ [0-9][[:space:]]+[0-9] ]] || die "Разделяйте порты запятыми."
     token="${token//[[:space:]]/}"
     [[ -n "$token" ]] || die "Пустой элемент в списке портов: ${spec}"
     proto="$extra"
@@ -613,7 +617,7 @@ apply_settings() {
   fi
 
   local persistent_tmp runtime_tmp rollback_file=""
-  persistent_tmp=$(mktemp /etc/.nftables.conf.XXXXXX) \
+  persistent_tmp=$(mktemp "${NFT_CONFIG%/*}/.nftables.conf.XXXXXX") \
     || { warn "Не удалось создать временный файл nftables"; return 1; }
   runtime_tmp=$(mktemp "${STATE_DIR}/.runtime-rules.XXXXXX") \
     || { rm -f "$persistent_tmp"; warn "Не удалось создать временный файл применения правил"; return 1; }
@@ -633,8 +637,7 @@ apply_settings() {
     return 1
   fi
 
-  if ! nft -c -f "$runtime_tmp" >/dev/null 2>&1; then
-    nft -c -f "$runtime_tmp" >&2 || true
+  if ! nft -c -f "$runtime_tmp" >/dev/null; then
     rm -f "$persistent_tmp" "$runtime_tmp"
     warn "nftables: проверка конфигурации не прошла; действующие правила не изменены"
     return 1
@@ -655,12 +658,20 @@ apply_settings() {
   mv -f "$persistent_tmp" "$NFT_CONFIG" \
     || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; warn "Не удалось записать ${NFT_CONFIG}"; return 1; }
   if ! nft -f "$runtime_tmp"; then
-    if [[ -n "$rollback_file" ]]; then cp -a "$rollback_file" "$NFT_CONFIG" || true; else rm -f "$NFT_CONFIG"; fi
-    rm -f "$runtime_tmp" "$rollback_file"
-    warn "nftables: не удалось применить правила; прежний конфиг восстановлен"
+    rm -f "$runtime_tmp"
+    if [[ -n "$rollback_file" ]]; then
+      mv -f "$rollback_file" "$NFT_CONFIG" || warn "Не удалось восстановить ${NFT_CONFIG}. Копия сохранена в ${rollback_file}"
+    else
+      rm -f "$NFT_CONFIG" || warn "Не удалось удалить ${NFT_CONFIG}"
+    fi
+    warn "nftables: не удалось применить правила"
     return 1
   fi
   rm -f "$runtime_tmp" "$rollback_file"
+  if command -v systemctl >/dev/null 2>&1; then
+    configure_nftables_service_override || true
+    systemctl enable nftables.service >/dev/null 2>&1 || warn "Не удалось включить nftables.service в автозагрузку"
+  fi
   ok "nftables применены: портов ${#PORTS[@]}, пробросов ${#FORWARDS[@]}, security rules включены"
 }
 
@@ -668,15 +679,13 @@ cmd_open() {
   parse_port_list "$@"
   ensure_ready
   load_ports
-  local entry item proto port found=0 labels="" already_labels=""
+  local entry item proto port labels="" already_labels=""
+  local -A opened=()
   local -a old_ports=("${PORTS[@]}")
   local -a new_entries=() already_entries=()
+  for item in "${PORTS[@]}"; do opened["$item"]=1; done
   for entry in "${PARSED_PORTS[@]}"; do
-    found=0
-    for item in "${PORTS[@]:-}"; do
-      if [[ "$item" == "$entry" ]]; then found=1; break; fi
-    done
-    if [[ "$found" == "0" ]]; then
+    if [[ -z "${opened[$entry]:-}" ]]; then
       PORTS+=("$entry")
       new_entries+=("$entry")
     else
@@ -713,12 +722,13 @@ cmd_close() {
   parse_port_list "$@"
   ensure_ready
   load_ports
-  local entry item proto port found=0 labels="" absent_labels="" has_tcp=0 ssh_port
+  local entry item proto port labels="" absent_labels="" has_tcp=0 ssh_port
+  local -A requested=()
   local -a next=() removed=() absent=()
   local -a old_ports=("${PORTS[@]}")
   for entry in "${PARSED_PORTS[@]}"; do
-    proto="${entry%% *}"
-    if [[ "$proto" == "tcp" ]]; then has_tcp=1; break; fi
+    requested["$entry"]=1
+    if [[ "$entry" == tcp\ * ]]; then has_tcp=1; fi
   done
   if [[ "$has_tcp" == "1" ]]; then
     if [[ "$FORCE_SSH" == "1" ]]; then
@@ -743,11 +753,8 @@ cmd_close() {
   fi
   for item in "${PORTS[@]:-}"; do
     [[ -n "$item" ]] || continue
-    found=0
-    for entry in "${PARSED_PORTS[@]}"; do
-      if [[ "$item" == "$entry" ]]; then found=1; break; fi
-    done
-    if [[ "$found" == "1" ]]; then
+    if [[ -n "${requested[$item]:-}" ]]; then
+      requested["$item"]=removed
       removed+=("$item")
     else
       next+=("$item")
@@ -758,11 +765,7 @@ cmd_close() {
     return 0
   fi
   for entry in "${PARSED_PORTS[@]}"; do
-    found=0
-    for item in "${removed[@]}"; do
-      if [[ "$item" == "$entry" ]]; then found=1; break; fi
-    done
-    if [[ "$found" == "0" ]]; then absent+=("$entry"); fi
+    if [[ "${requested[$entry]}" != removed ]]; then absent+=("$entry"); fi
   done
   if (( ${#next[@]} > 0 )); then PORTS=("${next[@]}"); else PORTS=(); fi
   save_ports || die "Не удалось сохранить список портов"
@@ -1270,4 +1273,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
+fi
