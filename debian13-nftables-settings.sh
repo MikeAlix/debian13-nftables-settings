@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.2.1"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -417,7 +417,7 @@ EOF
         # echo-request ограничиваем, остальные типы принимаем.
         icmpv6 type echo-request limit rate 5/second burst 10 packets accept
         icmpv6 type echo-request drop
-        icmpv6 accept
+        meta l4proto ipv6-icmp accept
 
         # IPv4: важные ICMP-ошибки и ping с ограничением.
         icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
