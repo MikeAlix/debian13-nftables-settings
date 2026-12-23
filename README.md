@@ -185,8 +185,8 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 - DHCPv4/DHCPv6-клиент на хосте и DHCP/DNS от мостов Incus разрешены;
 - исходящий трафик не ограничивается;
 - forwarded-трафик разрешён для `established,related`, DNAT-соединений и
-  интерфейсов Incus (`incusbr*`, `veth*`, `tap*`); остальной forwarding
-  отбрасывается.
+  исходящего из интерфейсов Incus трафика (`incusbr*`, `veth*`, `tap*`);
+  остальной forwarding отбрасывается.
 
 Таблица Incus `inet incus` не изменяется.
 

@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.3.0"
+SCRIPT_VERSION="2.3.1"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -496,11 +496,8 @@ EOF
         ct state established,related accept
         ct status dnat accept
         iifname "incusbr*" accept
-        oifname "incusbr*" accept
         iifname "veth*" accept
-        oifname "veth*" accept
         iifname "tap*" accept
-        oifname "tap*" accept
     }
 }
 EOF
@@ -511,6 +508,10 @@ apply_settings() {
   ensure_ready
   load_ports
   load_forwards
+  if (( ${#FORWARDS[@]} > 0 )) && [[ -r /proc/sys/net/ipv4/ip_forward ]] \
+     && [[ "$(</proc/sys/net/ipv4/ip_forward)" != "1" ]]; then
+    warn "net.ipv4.ip_forward=0 — DNAT-пробросы не будут работать, пока forwarding не включён."
+  fi
 
   if ! ssh_ports_allowed; then
     warn "Конфигурация не применена: текущий SSH-порт должен оставаться открытым. Откройте SSH-порт и повторите."
