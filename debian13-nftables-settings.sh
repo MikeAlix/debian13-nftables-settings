@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.2.1"
+SCRIPT_VERSION="2.3.0"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -111,10 +111,12 @@ validate_proto() {
   [[ "$1" == "tcp" || "$1" == "udp" ]]
 }
 
+validate_iface_format() {
+  [[ "$1" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]
+}
+
 validate_iface() {
-  local iface="$1"
-  [[ "$iface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || return 1
-  ip link show dev "$iface" >/dev/null 2>&1
+  validate_iface_format "$1" && ip link show dev "$1" >/dev/null 2>&1
 }
 
 validate_ipv4() {
@@ -133,7 +135,7 @@ validate_ipv4() {
 validate_comment() {
   local comment="$1" bytes
   [[ -z "$comment" ]] && return 0
-  if [[ "$comment" == *$'\n'* || "$comment" == *$'\r'* || "$comment" == *$'\t'* ]]; then
+  if [[ "$comment" == *$'\n'* || "$comment" == *$'\r'* || "$comment" == *$'\t'* || "$comment" == *'"'* || "$comment" == *\\* ]]; then
     return 1
   fi
   bytes=$(printf '%s' "$comment" | wc -c)
@@ -141,8 +143,11 @@ validate_comment() {
   return 0
 }
 
-escape_nft_string() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+trim_comment() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
 }
 
 detect_wan_iface() {
@@ -158,13 +163,32 @@ detect_wan_iface() {
 }
 
 current_ssh_ports() {
-  sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -nu || true
+  local sshd_out="" socket_listen=""
+  {
+    sshd_out=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null || sshd -T 2>/dev/null || true)
+    if [[ -n "$sshd_out" ]]; then
+      printf '%s\n' "$sshd_out" | awk '$1 == "port" {print $2}' || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+      socket_listen=$(systemctl show ssh.socket -p Listen --value 2>/dev/null || true)
+      if [[ -n "$socket_listen" ]]; then
+        printf '%s\n' "$socket_listen" | grep -oE '\]:[0-9]+' | sed 's/^.*://' || true
+        printf '%s\n' "$socket_listen" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+' | sed 's/^.*://' || true
+        printf '%s\n' "$socket_listen" | grep -oE '(^|[[:space:]])\*:[0-9]+' | sed 's/^.*://' || true
+      fi
+    fi
+    if command -v ss >/dev/null 2>&1; then
+      ss -ltnp 2>/dev/null | awk '$1 == "LISTEN" && /users:\(\("sshd"/ {print $4}' \
+        | sed -E 's/.*:([0-9]+)$/\1/' || true
+    fi
+  } | awk '/^[0-9]+$/ {n=$1+0; if (n >= 1 && n <= 65535) print n}' | sort -nu
 }
 
 ssh_ports_allowed() {
-  local ssh_port item found
+  local ssh_port item found detected=0
   while IFS= read -r ssh_port; do
     [[ -n "$ssh_port" ]] || continue
+    detected=1
     found=0
     for item in "${PORTS[@]:-}"; do
       if [[ "$item" == "tcp ${ssh_port}" ]]; then
@@ -177,6 +201,10 @@ ssh_ports_allowed() {
       return 1
     fi
   done < <(current_ssh_ports)
+  if [[ "$detected" != "1" ]]; then
+    warn "SSH: не удалось определить текущие SSH-порты — конфигурация не применена."
+    return 1
+  fi
   return 0
 }
 
@@ -190,7 +218,15 @@ add_port_entry() {
 
 snapshot_public_listeners() {
   command -v ss >/dev/null 2>&1 || return 0
-  local listen_output rule port proto
+  local listen_output rule port proto incus_addrs="" has_incus=0
+  if command -v ip >/dev/null 2>&1; then
+    if ip -o link show 2>/dev/null | awk -F': ' '$2 ~ /^incusbr/ {found=1} END {exit(found ? 0 : 1)}'; then
+      has_incus=1
+    fi
+    incus_addrs=$(ip -o addr show 2>/dev/null \
+      | awk '$2 ~ /^incusbr/ {split($4,a,"/"); print a[1]}' \
+      | tr '\n' ' ' | sed 's/ $//' || true)
+  fi
   listen_output=$(ss -lntu 2>/dev/null) || return 0
   while IFS= read -r rule; do
     [[ -n "$rule" ]] || continue
@@ -199,7 +235,8 @@ snapshot_public_listeners() {
     [[ "$port" =~ ^[0-9]+$ ]] || continue
     [[ "$proto" == "tcp" || "$proto" == "udp" ]] || continue
     add_port_entry "$proto" "$port"
-  done < <(printf '%s\n' "$listen_output" | awk '
+  done < <(printf '%s\n' "$listen_output" | awk -v incus_addrs="$incus_addrs" -v has_incus="$has_incus" '
+    BEGIN { n_incus=split(incus_addrs, incus, " ") }
     {
       loc=$5
       if (loc !~ /:[0-9]+$/) next
@@ -213,6 +250,12 @@ snapshot_public_listeners() {
       gsub(/^\[/,"",addr); gsub(/\]$/,"",addr)
       sub(/%.*$/,"",addr)
       if (addr ~ /^127\./ || addr=="::1" || addr ~ /^::ffff:127\./) next
+      if (addr ~ /^fe80:/) next
+      skip=0
+      for (i=1; i<=n_incus; i++) if (addr==incus[i]) { skip=1; break }
+      if (skip) next
+      if ($1=="udp" && (port=="68" || port=="546")) next
+      if ($1=="udp" && has_incus==1 && (port=="67" || port=="547") && (addr=="0.0.0.0" || addr=="::" || addr=="*")) next
       if (port+0 < 1 || port+0 > 65535) next
       if ($1 != "tcp" && $1 != "udp") next
       print port "/" $1
@@ -232,7 +275,7 @@ initialize_ports_once() {
   fi
   snapshot_public_listeners
   local ssh_ports_raw p
-  ssh_ports_raw=$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' || true)
+  ssh_ports_raw=$(current_ssh_ports || true)
   for p in $ssh_ports_raw; do add_port_entry tcp "$p"; done
   local has_tcp=0 item
   for item in "${PORTS[@]:-}"; do
@@ -261,14 +304,18 @@ ensure_ready() {
 
 load_ports() {
   PORTS=()
-  local proto port
+  local proto port normalized entry
   [[ -f "$PORTS_FILE" ]] || return 0
   while read -r proto port; do
     if [[ -z "$proto" && -z "$port" ]]; then continue; fi
-    if validate_proto "$proto" && [[ "$port" =~ ^[0-9]+$ ]]; then
-      PORTS+=("${proto} ${port}")
+    if validate_proto "$proto" && normalized=$(normalize_port "$port"); then
+      entry="${proto} ${normalized}"
+      PORTS+=("$entry")
     fi
   done < "$PORTS_FILE"
+  if (( ${#PORTS[@]} > 0 )); then
+    mapfile -t PORTS < <(printf '%s\n' "${PORTS[@]}" | sort -u)
+  fi
 }
 
 save_ports() {
@@ -285,21 +332,25 @@ save_ports() {
 
 load_forwards() {
   FORWARDS=()
-  local proto ext_port iface target_ip target_port comment
+  local proto ext_port iface target_ip target_port comment ep tp
   [[ -f "$FORWARDS_FILE" ]] || return 0
   while read -r proto ext_port iface target_ip target_port comment; do
     if [[ -z "$proto" && -z "$ext_port" && -z "$iface" && -z "$target_ip" && -z "$target_port" ]]; then
       continue
     fi
+    comment=$(trim_comment "$comment")
     if validate_proto "$proto" \
-       && [[ "$ext_port" =~ ^[0-9]+$ ]] \
-       && [[ "$iface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] \
-       && [[ "$target_ip" =~ ^[0-9.]+$ ]] \
-       && [[ "$target_port" =~ ^[0-9]+$ ]]; then
-      if ! validate_comment "$comment"; then comment=""; fi
-      FORWARDS+=("${proto} ${ext_port} ${iface} ${target_ip} ${target_port}${comment:+ ${comment}}")
+       && validate_iface_format "$iface" \
+       && validate_ipv4 "$target_ip" \
+       && ep=$(normalize_port "$ext_port") \
+       && tp=$(normalize_port "$target_port") \
+       && validate_comment "$comment"; then
+      FORWARDS+=("${proto} ${ep} ${iface} ${target_ip} ${tp}${comment:+ ${comment}}")
     fi
   done < "$FORWARDS_FILE"
+  if (( ${#FORWARDS[@]} > 0 )); then
+    mapfile -t FORWARDS < <(printf '%s\n' "${FORWARDS[@]}" | sort -u)
+  fi
 }
 
 save_forwards() {
@@ -319,12 +370,14 @@ parse_port_command() {
   local spec="$1" extra="${2:-}" p="" inproto=""
   PROTO=""
   if [[ -n "$extra" ]]; then
+    extra="${extra,,}"
     validate_proto "$extra" || die "Протокол должен быть tcp или udp: ${extra}"
     PROTO="$extra"
   fi
   if [[ "$spec" == */* ]]; then
     p="${spec%%/*}"
     inproto="${spec#*/}"
+    inproto="${inproto,,}"
     validate_proto "$inproto" || die "Протокол должен быть tcp или udp: ${inproto}"
     if [[ -n "$PROTO" && "$PROTO" != "$inproto" ]]; then
       die "Протокол указан дважды и не совпадает: ${spec} и ${extra}"
@@ -339,7 +392,7 @@ parse_port_command() {
 
 generate_settings_file() {
   local path="$1"
-  local entry proto ext_port iface target_ip target_port port comment escaped_comment
+  local entry proto ext_port iface target_ip target_port port comment
   local tcp_ports="" udp_ports=""
   for entry in "${PORTS[@]:-}"; do
     [[ -n "$entry" ]] || continue
@@ -386,9 +439,8 @@ EOF
       for entry in "${FORWARDS[@]}"; do
         read -r proto ext_port iface target_ip target_port comment <<< "$entry"
         if [[ -n "$comment" ]]; then
-          escaped_comment=$(escape_nft_string "$comment")
           printf '        iifname "%s" meta nfproto ipv4 %s dport %s dnat ip to %s:%s comment "%s"\n' \
-            "$iface" "$proto" "$ext_port" "$target_ip" "$target_port" "$escaped_comment"
+            "$iface" "$proto" "$ext_port" "$target_ip" "$target_port" "$comment"
         else
           printf '        iifname "%s" meta nfproto ipv4 %s dport %s dnat ip to %s:%s comment "d13ns-fwd:%s:%s"\n' \
             "$iface" "$proto" "$ext_port" "$target_ip" "$target_port" "$proto" "$ext_port"
@@ -441,6 +493,8 @@ EOF
         type filter hook forward priority 0; policy drop;
 
         ct state invalid drop
+        ct state established,related accept
+        ct status dnat accept
         iifname "incusbr*" accept
         oifname "incusbr*" accept
         iifname "veth*" accept
@@ -459,50 +513,57 @@ apply_settings() {
   load_forwards
 
   if ! ssh_ports_allowed; then
-    die "Конфигурация не применена: текущий SSH-порт должен оставаться открытым. Откройте SSH-порт и повторите."
+    warn "Конфигурация не применена: текущий SSH-порт должен оставаться открытым. Откройте SSH-порт и повторите."
+    return 1
   fi
 
   local persistent_tmp runtime_tmp rollback_file=""
   persistent_tmp=$(mktemp /etc/.nftables.conf.XXXXXX) \
-    || die "Не удалось создать временный файл nftables"
+    || { warn "Не удалось создать временный файл nftables"; return 1; }
   runtime_tmp=$(mktemp "${STATE_DIR}/.runtime-rules.XXXXXX") \
-    || { rm -f "$persistent_tmp"; die "Не удалось создать временный файл применения правил"; }
+    || { rm -f "$persistent_tmp"; warn "Не удалось создать временный файл применения правил"; return 1; }
 
   generate_settings_file "$persistent_tmp" \
-    || { rm -f "$persistent_tmp" "$runtime_tmp"; die "Не удалось сформировать правила nftables"; }
-  chmod 644 "$persistent_tmp" || { rm -f "$persistent_tmp" "$runtime_tmp"; die "Не удалось выставить права на файл настроек"; }
+    || { rm -f "$persistent_tmp" "$runtime_tmp"; warn "Не удалось сформировать правила nftables"; return 1; }
+  chmod 644 "$persistent_tmp" || { rm -f "$persistent_tmp" "$runtime_tmp"; warn "Не удалось выставить права на файл настроек"; return 1; }
 
-  {
+  if ! {
     if legacy_table_present; then
       printf 'delete table inet debian13_setup\n'
     fi
     cat "$persistent_tmp"
-  } > "$runtime_tmp"
+  } > "$runtime_tmp"; then
+    rm -f "$persistent_tmp" "$runtime_tmp"
+    warn "Не удалось сформировать runtime-правила nftables"
+    return 1
+  fi
 
   if ! nft -c -f "$runtime_tmp" >/dev/null 2>&1; then
     nft -c -f "$runtime_tmp" >&2 || true
     rm -f "$persistent_tmp" "$runtime_tmp"
-    die "nftables: проверка конфигурации не прошла; действующие правила не изменены"
+    warn "nftables: проверка конфигурации не прошла; действующие правила не изменены"
+    return 1
   fi
 
   if [[ -f "$NFT_CONFIG" ]]; then
     rollback_file=$(mktemp "${STATE_DIR}/.rollback.XXXXXX") \
-      || { rm -f "$persistent_tmp" "$runtime_tmp"; die "Не удалось создать временную резервную копию ${NFT_CONFIG}"; }
+      || { rm -f "$persistent_tmp" "$runtime_tmp"; warn "Не удалось создать временную резервную копию ${NFT_CONFIG}"; return 1; }
     cp -a "$NFT_CONFIG" "$rollback_file" \
-      || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; die "Не удалось сохранить резервную копию ${NFT_CONFIG}"; }
+      || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; warn "Не удалось сохранить резервную копию ${NFT_CONFIG}"; return 1; }
     if ! grep -qF '# Managed by debian13-nftables-settings.sh' "$NFT_CONFIG" 2>/dev/null \
        && [[ ! -f "${STATE_DIR}/nftables.conf.backup" ]]; then
       cp -a "$NFT_CONFIG" "${STATE_DIR}/nftables.conf.backup" \
-        || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; die "Не удалось сохранить исходный ${NFT_CONFIG}"; }
+        || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; warn "Не удалось сохранить исходный ${NFT_CONFIG}"; return 1; }
     fi
   fi
 
   mv -f "$persistent_tmp" "$NFT_CONFIG" \
-    || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; die "Не удалось записать ${NFT_CONFIG}"; }
+    || { rm -f "$persistent_tmp" "$runtime_tmp" "$rollback_file"; warn "Не удалось записать ${NFT_CONFIG}"; return 1; }
   if ! nft -f "$runtime_tmp"; then
     if [[ -n "$rollback_file" ]]; then cp -a "$rollback_file" "$NFT_CONFIG" || true; else rm -f "$NFT_CONFIG"; fi
     rm -f "$runtime_tmp" "$rollback_file"
-    die "nftables: не удалось применить правила; действующая конфигурация не изменена"
+    warn "nftables: не удалось применить правила; прежний конфиг восстановлен"
+    return 1
   fi
   rm -f "$runtime_tmp" "$rollback_file"
   ok "nftables применены: портов ${#PORTS[@]}, пробросов ${#FORWARDS[@]}, security rules включены"
@@ -513,14 +574,22 @@ cmd_open() {
   ensure_ready
   load_ports
   local entry="${PROTO} ${PORT}" found=0 item
+  local -a old_ports=()
   for item in "${PORTS[@]:-}"; do
     if [[ "$item" == "$entry" ]]; then found=1; break; fi
   done
   if [[ "$found" == "0" ]]; then
+    old_ports=("${PORTS[@]}")
     PORTS+=("$entry")
     save_ports || die "Не удалось сохранить список портов"
   fi
-  apply_settings
+  if ! apply_settings; then
+    if [[ "$found" == "0" ]]; then
+      PORTS=("${old_ports[@]}")
+      save_ports || warn "Не удалось восстановить список портов"
+    fi
+    die "Не удалось применить настройки; изменения отменены"
+  fi
   if [[ "$found" == "1" ]]; then
     ok "Порт ${PORT}/${PROTO} уже открыт"
   else
@@ -533,15 +602,19 @@ cmd_close() {
   ensure_ready
   load_ports
   if [[ "$PROTO" == "tcp" ]]; then
-    local ssh_port
+    local ssh_port detected=0
     while IFS= read -r ssh_port; do
+      detected=1
       if [[ -n "$ssh_port" && "$ssh_port" == "$PORT" ]]; then
         die "Порт ${PORT}/tcp используется текущим SSH. Сначала переведите SSH на другой порт — закрытие этого порта заблокирует сервер."
       fi
     done < <(current_ssh_ports)
+    if [[ "$detected" != "1" ]]; then
+      die "Не удалось определить текущие SSH-порты — не могу безопасно закрыть порт ${PORT}/tcp."
+    fi
   fi
   local entry="${PROTO} ${PORT}" found=0 item
-  local -a next=()
+  local -a next=() old_ports=()
   for item in "${PORTS[@]:-}"; do
     [[ -n "$item" ]] || continue
     if [[ "$item" == "$entry" ]]; then
@@ -554,14 +627,19 @@ cmd_close() {
     info "Порт ${PORT}/${PROTO} не открыт."
     return 0
   fi
+  old_ports=("${PORTS[@]}")
   if (( ${#next[@]} > 0 )); then PORTS=("${next[@]}"); else PORTS=(); fi
   save_ports || die "Не удалось сохранить список портов"
-  apply_settings
+  if ! apply_settings; then
+    PORTS=("${old_ports[@]}")
+    save_ports || warn "Не удалось восстановить список портов"
+    die "Не удалось применить настройки; изменения отменены"
+  fi
   ok "Порт ${PORT}/${PROTO} закрыт"
 }
 
 cmd_ports() {
-  ensure_ready
+  require_root
   load_ports
   local entry proto port tcp_list="" udp_list=""
   for entry in "${PORTS[@]:-}"; do
@@ -576,7 +654,7 @@ cmd_ports() {
 
 base_set_ports() {
   local set_name="$1"
-  nft list set inet debian13_setup "$set_name" 2>/dev/null \
+  nft -n list set inet debian13_setup "$set_name" 2>/dev/null \
     | tr '\n' ' ' \
     | sed -n 's/.*elements = {\([^}]*\)}.*/\1/p' \
     | tr ',' '\n' \
@@ -590,7 +668,7 @@ base_set_ports() {
 cmd_forward_add() {
   local proto="" ext_port="" target="" iface="" comment="" p="" ep="" iif="" tip="" tport="" entry=""
   local existing="" existing_tip="" existing_tport="" existing_comment=""
-  local -a pos=()
+  local -a pos=() old_forwards=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --iface) [[ $# -ge 2 ]] || die "--iface требует имя интерфейса"; iface="$2"; shift 2 ;;
@@ -603,15 +681,20 @@ cmd_forward_add() {
   done
   [[ ${#pos[@]} -eq 3 ]] || die "Использование: forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE] [--comment \"Текст\"]"
   proto="${pos[0]}"; ext_port="${pos[1]}"; target="${pos[2]}"
+  proto="${proto,,}"
+  comment=$(trim_comment "$comment")
   validate_proto "$proto" || die "Протокол должен быть tcp или udp: ${proto}"
-  validate_comment "$comment" || die "Некорректный комментарий: не более 100 байт, без переводов строк и табуляции."
+  validate_comment "$comment" || die "Некорректный комментарий: не более 100 байт, без переводов строк, табуляции, кавычек и обратной косой черты."
   ext_port=$(normalize_port "$ext_port") || die "Некорректный внешний порт: ${pos[1]}"
-  [[ "$target" != *:*:* ]] || die "IPv6-адрес назначения пока не поддерживается; укажите IPv4."
+  [[ "$target" != *:*:* ]] || die "Цель должна быть в формате IPv4:порт (IPv6 не поддерживается): ${target}"
   [[ "$target" == *:* ]] || die "Цель должна быть в формате <ip_назначения>:<порт>, например 10.10.0.25:80"
   tip="${target%:*}"; tport="${target##*:}"
   validate_ipv4 "$tip" || die "Некорректный IPv4-адрес назначения: ${tip}"
   tport=$(normalize_port "$tport") || die "Некорректный внутренний порт: ${target##*:}"
 
+  require_root
+  require_nft
+  command -v ip >/dev/null 2>&1 || die "Команда ip не найдена (пакет iproute2)."
   if [[ -z "$iface" ]]; then
     iface=$(detect_wan_iface) || die "Не удалось определить внешний интерфейс по default route. Укажите --iface явно."
   fi
@@ -619,6 +702,19 @@ cmd_forward_add() {
 
   ensure_ready
   load_forwards
+  load_ports
+  if [[ "$proto" == "tcp" ]]; then
+    local ssh_port
+    while IFS= read -r ssh_port; do
+      [[ -n "$ssh_port" ]] || continue
+      if [[ "$ssh_port" == "$ext_port" ]]; then
+        die "Внешний порт ${ext_port}/tcp используется текущим SSH. Проброс перехватит SSH-трафик на ${iface} и заблокирует доступ к серверу."
+      fi
+    done < <(current_ssh_ports)
+  fi
+  if [[ " ${PORTS[*]:-} " == *" ${proto} ${ext_port} "* ]]; then
+    warn "Порт ${ext_port}/${proto} уже открыт на хосте: DNAT на ${iface} будет перехватывать входящий трафик до локальной службы."
+  fi
   entry="${proto} ${ext_port} ${iface} ${tip} ${tport}${comment:+ ${comment}}"
   for existing in "${FORWARDS[@]:-}"; do
     [[ -n "$existing" ]] || continue
@@ -629,21 +725,26 @@ cmd_forward_add() {
           ok "Такой проброс уже настроен: ${iface}:${ext_port}/${proto} -> ${tip}:${tport}"
           return 0
         fi
-        die "Такой проброс уже настроен, но с другим комментарием. Удалите его (forward del ${proto} ${ext_port}) и добавьте заново с нужным --comment."
+        die "Такой проброс уже настроен, но с другим комментарием. Удалите его (forward del ${proto} ${ext_port} --iface ${iface}) и добавьте заново с нужным --comment."
       fi
       die "Проброс ${proto}/${ext_port} на ${iface} уже настроен на ${existing_tip}:${existing_tport}. Сначала удалите его."
     fi
   done
 
+  old_forwards=("${FORWARDS[@]}")
   FORWARDS+=("$entry")
   save_forwards || die "Не удалось сохранить список пробросов"
-  apply_settings
+  if ! apply_settings; then
+    FORWARDS=("${old_forwards[@]}")
+    save_forwards || warn "Не удалось восстановить список пробросов"
+    die "Не удалось применить настройки; изменения отменены"
+  fi
   ok "Проброс добавлен: ${iface}:${ext_port}/${proto} -> ${tip}:${tport}${comment:+ — комментарий: ${comment}}"
 }
 
 cmd_forward_del() {
   local proto="" ext_port="" iface="" p="" ep="" iif="" tip="" tport="" comment="" item=""
-  local -a pos=() next=()
+  local -a pos=() next=() old_forwards=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --iface) [[ $# -ge 2 ]] || die "--iface требует имя интерфейса"; iface="$2"; shift 2 ;;
@@ -654,9 +755,10 @@ cmd_forward_del() {
   done
   [[ ${#pos[@]} -eq 2 ]] || die "Использование: forward del <tcp|udp> <внешний_порт> [--iface IFACE]"
   proto="${pos[0]}"; ext_port="${pos[1]}"
+  proto="${proto,,}"
   validate_proto "$proto" || die "Протокол должен быть tcp или udp: ${proto}"
   ext_port=$(normalize_port "$ext_port") || die "Некорректный внешний порт: ${pos[1]}"
-  if [[ -n "$iface" ]]; then validate_iface "$iface" || die "Интерфейс не найден: ${iface}"; fi
+  if [[ -n "$iface" ]]; then validate_iface_format "$iface" || die "Некорректное имя интерфейса: ${iface}"; fi
 
   ensure_ready
   load_forwards
@@ -674,9 +776,14 @@ cmd_forward_del() {
     info "Проброс ${proto}/${ext_port} не найден."
     return 0
   fi
+  old_forwards=("${FORWARDS[@]}")
   if (( ${#next[@]} > 0 )); then FORWARDS=("${next[@]}"); else FORWARDS=(); fi
   save_forwards || die "Не удалось сохранить список пробросов"
-  apply_settings
+  if ! apply_settings; then
+    FORWARDS=("${old_forwards[@]}")
+    save_forwards || warn "Не удалось восстановить список пробросов"
+    die "Не удалось применить настройки; изменения отменены"
+  fi
   ok "Проброс ${proto}/${ext_port} удалён"
 }
 
@@ -689,7 +796,7 @@ cmd_forward_list() {
     return 0
   fi
   printf '  %-5s %-8s %-10s %-24s %s\n' "PROTO" "EXT" "IFACE" "TARGET" "COMMENT"
-  local proto ext_port iface target_ip target_port comment
+  local proto ext_port iface target_ip target_port comment item
   for item in "${FORWARDS[@]}"; do
     read -r proto ext_port iface target_ip target_port comment <<< "$item"
     printf '  %-5s %-8s %-10s %-24s %s\n' "$proto" "$ext_port" "$iface" "${target_ip}:${target_port}" "$comment"
@@ -712,10 +819,12 @@ cmd_forward() {
 }
 
 cmd_status() {
-  ensure_ready
+  require_root
+  require_nft
+  command -v ip >/dev/null 2>&1 || die "Команда ip не найдена (пакет iproute2)."
   load_ports
   load_forwards
-  local settings_state="отсутствует" item proto port iface tip tport comment
+  local settings_state="отсутствует" item proto port ext_port iface tip tport comment
   if settings_table_present; then settings_state="активна"; fi
 
   printf '\n%s=== debian13-nftables-settings ===%s\n' "$C_BOLD" "$C_RESET"
@@ -789,7 +898,7 @@ prompt_target_interactive() {
   while true; do
     target=$(prompt_value "IP:порт назначения (например 10.10.0.25:80)") || return 1
     if [[ "$target" == *:*:* ]]; then
-      warn "IPv6-адрес назначения пока не поддерживается; введите IPv4."
+      warn "Цель должна быть в формате IPv4:порт (IPv6 не поддерживается): ${target}"
       continue
     fi
     if [[ "$target" != *:* ]]; then
@@ -848,8 +957,9 @@ menu_add_forward() {
   iface=$(prompt_iface_interactive) || return 1
   while true; do
     comment=$(prompt_value "Комментарий (необязательно, Enter — без комментария)") || return 1
+    comment=$(trim_comment "$comment")
     if validate_comment "$comment"; then break; fi
-    warn "Комментарий: не более 100 байт, без переводов строк и табуляции."
+    warn "Комментарий: не более 100 байт, без переводов строк, табуляции, кавычек и обратной косой черты."
   done
   args=("$proto" "$ext_port" "$target" --iface "$iface")
   if [[ -n "$comment" ]]; then args+=(--comment "$comment"); fi
@@ -869,8 +979,8 @@ menu_del_forward() {
   ext_port=$(prompt_port_interactive "Внешний порт") || return 1
   while true; do
     iface=$(prompt_value "Интерфейс (Enter — удалить для всех интерфейсов)") || return 1
-    if [[ -z "$iface" ]] || validate_iface "$iface"; then break; fi
-    warn "Интерфейс '${iface}' не найден."
+    if [[ -z "$iface" ]] || validate_iface_format "$iface"; then break; fi
+    warn "Некорректное имя интерфейса '${iface}'."
   done
   args=("$proto" "$ext_port")
   if [[ -n "$iface" ]]; then args+=(--iface "$iface"); fi

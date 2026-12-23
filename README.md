@@ -25,8 +25,8 @@ Incus и умеренные правила безопасности сервер
 - Debian 13 (`trixie`), systemd, root;
 - `nftables` и `iproute2` (`nft`, `ip`, `ss`);
 - для NAT-проброса — установленный и запущенный Incus с включённым forwarding;
-- для SSH-проверки — `openssh-server` (`sshd -T`). Если SSH не установлен,
-  проверка SSH просто не применяется.
+- `openssh-server` (`sshd`/`ssh.socket`): скрипт отказывается применять
+  правила, если не может определить текущие SSH-порты.
 
 ## Быстрый старт
 
@@ -59,8 +59,11 @@ sudo bash debian13-nftables-settings.sh
 При первом применении скрипт создаёт `/etc/debian13-nftables-settings/` и
 формирует начальный список разрешённых портов из:
 
-- текущих SSH-портов из `sshd -T`;
-- публично слушающих TCP/UDP-портов (по `ss -lntu`, кроме loopback);
+- текущих SSH-портов из `sshd -T -C user=root,host=localhost,addr=127.0.0.1`
+  (с fallback на `sshd -T`, `ssh.socket` и слушающие процессы `sshd`);
+- публично слушающих TCP/UDP-портов (по `ss -lntu`, кроме loopback и
+  link-local, адресов мостов `incusbr*`, клиентских DHCP-портов 68/546 и
+  wildcard-портов DHCP 67/547 при наличии моста Incus);
 - прежнего файла `ports.conf`, если он уже есть;
 - множеств `allowed_tcp_ports`/`allowed_udp_ports` таблицы
   `inet debian13_setup`, если на сервере осталась такая таблица.
@@ -109,9 +112,10 @@ sudo bash debian13-nftables-settings.sh close 51820/udp
 ### Защита SSH
 
 Перед применением конфигурации скрипт проверяет, что все текущие SSH-порты
-(`sshd -T`) присутствуют в списке разрешённых TCP-портов. Если хотя бы одного
-нет, `apply`/`open`/`close`/`forward` завершаются ошибкой, а действующие
-правила и `/etc/nftables.conf` не изменяются.
+(`sshd -T -C ...`, `ssh.socket`, слушающие процессы `sshd`) присутствуют в
+списке разрешённых TCP-портов. Если хотя бы одного нет или текущие SSH-порты
+определить не удалось, `apply`/`open`/`close`/`forward` завершаются ошибкой,
+а действующие правила и `/etc/nftables.conf` не изменяются.
 
 Закрыть порт, который сейчас используется SSH, командой `close` нельзя:
 скрипт откажет и предложит сначала перевести SSH на другой порт. После смены
@@ -139,8 +143,10 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 ```
 
 Комментарий необязателен; если он не задан, используется автоматический
-`d13ns-fwd:<proto>:<внешний_порт>`. При заданном комментарии в nftables
-записывается именно он, а `forward list` показывает его в колонке `COMMENT`:
+`d13ns-fwd:<proto>:<внешний_порт>`. Пробелы по краям комментария обрезаются;
+кавычки `"` и обратная косая черта `\` в комментарии не допускаются. При
+заданном комментарии в nftables записывается именно он, а `forward list`
+показывает его в колонке `COMMENT`:
 
 ```text
   PROTO EXT      IFACE      TARGET                   COMMENT
@@ -158,8 +164,9 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 - на хосте включён forwarding (его включает Incus) и есть маршрут до внутренней
   сети;
 - внешний порт разрешён у провайдера или в security group;
-- в таблице `inet debian13_settings` цепочка `forward` пропускает трафик через
-  интерфейсы Incus: `incusbr*`, `veth*`, `tap*`.
+- в таблице `inet debian13_settings` цепочка `forward` пропускает
+  established/related, DNAT-трафик и трафик через интерфейсы Incus:
+  `incusbr*`, `veth*`, `tap*`.
 
 ## Правила безопасности
 
@@ -177,10 +184,16 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 - ICMP и ICMPv6 echo-request ограничиваются до 5 запросов/сек (burst 10);
 - DHCPv4/DHCPv6-клиент на хосте и DHCP/DNS от мостов Incus разрешены;
 - исходящий трафик не ограничивается;
-- forwarded-трафик разрешён только через интерфейсы Incus (`incusbr*`, `veth*`,
-  `tap*`), остальной forwarding отбрасывается.
+- forwarded-трафик разрешён для `established,related`, DNAT-соединений и
+  интерфейсов Incus (`incusbr*`, `veth*`, `tap*`); остальной forwarding
+  отбрасывается.
 
 Таблица Incus `inet incus` не изменяется.
+
+Важно: не используйте `systemctl stop nftables` или `systemctl restart nftables`
+для обновления правил — штатный unit Debian может выполнить `nft flush ruleset`
+и удалить таблицу `inet incus`. Используйте `apply` (он загружает только
+`inet debian13_settings`) или `systemctl reload nftables`.
 
 ## CLI-команды
 
