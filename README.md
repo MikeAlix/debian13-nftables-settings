@@ -50,8 +50,9 @@ sudo bash debian13-nftables-settings.sh
 ```
 
 Выберите номер, после чего скрипт запросит данные: порт, протокол, IP:порт
-назначения, внешний интерфейс. Некорректный ввод не завершает скрипт — он
-попросит повторить. После действия меню остаётся открытым.
+назначения, внешний интерфейс, а для проброса — необязательный комментарий.
+Некорректный ввод не завершает скрипт — он попросит повторить. После действия
+меню остаётся открытым.
 
 ## Первый запуск
 
@@ -129,9 +130,21 @@ sudo bash debian13-nftables-settings.sh forward add tcp 8080 10.10.0.25:80
 # UDP с явным внешним интерфейсом
 sudo bash debian13-nftables-settings.sh forward add udp 51820 10.10.0.30:51820 --iface eth0
 
+# С комментарием, который попадёт в comment "..." правила nftables
+sudo bash debian13-nftables-settings.sh forward add tcp 2324 10.69.26.227:2325 --iface ens3 --comment "SSH контейнера"
+
 # Список и удаление
 sudo bash debian13-nftables-settings.sh forward list
 sudo bash debian13-nftables-settings.sh forward del tcp 8080
+```
+
+Комментарий необязателен; если он не задан, используется автоматический
+`d13ns-fwd:<proto>:<внешний_порт>`. При заданном комментарии в nftables
+записывается именно он, а `forward list` показывает его в колонке `COMMENT`:
+
+```text
+  PROTO EXT      IFACE      TARGET                   COMMENT
+  tcp   2324     ens3       10.69.26.227:2325        SSH контейнера
 ```
 
 Если `--iface` не указан, используется интерфейс маршрута по умолчанию
@@ -174,7 +187,7 @@ sudo bash debian13-nftables-settings.sh forward del tcp 8080
 open <port>[/tcp|udp] [tcp|udp]    Открыть входящий порт
 close <port>[/tcp|udp] [tcp|udp]   Закрыть входящий порт
 ports                              Показать все разрешённые входящие порты
-forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE]
+forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE] [--comment "Текст"]
 forward del <tcp|udp> <внешний_порт> [--iface IFACE]
 forward list
 apply                              Применить сохранённые настройки и security

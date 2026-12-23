@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -48,7 +48,7 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   ports                              Показать все разрешённые входящие порты
 
 Проброс портов (DNAT, IPv4):
-  forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE]
+  forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE] [--comment "Текст"]
   forward del <tcp|udp> <внешний_порт> [--iface IFACE]
   forward list
 
@@ -64,6 +64,7 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   sudo bash debian13-nftables-settings.sh open 51820/udp
   sudo bash debian13-nftables-settings.sh close 8080
   sudo bash debian13-nftables-settings.sh forward add tcp 8080 10.10.0.25:80
+  sudo bash debian13-nftables-settings.sh forward add tcp 2324 10.69.26.227:2325 --iface ens3 --comment "Веб-сервис контейнера"
   sudo bash debian13-nftables-settings.sh forward add udp 51820 10.10.0.30:51820 --iface eth0
   sudo bash debian13-nftables-settings.sh forward del tcp 8080
   sudo bash debian13-nftables-settings.sh forward list
@@ -127,6 +128,21 @@ validate_ipv4() {
   # Не разрешаем unspecified, loopback и multicast/broadcast в качестве цели.
   (( 10#$a != 0 && 10#$a != 127 && 10#$a < 224 )) || return 1
   return 0
+}
+
+validate_comment() {
+  local comment="$1" bytes
+  [[ -z "$comment" ]] && return 0
+  if [[ "$comment" == *$'\n'* || "$comment" == *$'\r'* || "$comment" == *$'\t'* ]]; then
+    return 1
+  fi
+  bytes=$(printf '%s' "$comment" | wc -c)
+  (( bytes <= 100 )) || return 1
+  return 0
+}
+
+escape_nft_string() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 detect_wan_iface() {
@@ -269,9 +285,9 @@ save_ports() {
 
 load_forwards() {
   FORWARDS=()
-  local proto ext_port iface target_ip target_port
+  local proto ext_port iface target_ip target_port comment
   [[ -f "$FORWARDS_FILE" ]] || return 0
-  while read -r proto ext_port iface target_ip target_port; do
+  while read -r proto ext_port iface target_ip target_port comment; do
     if [[ -z "$proto" && -z "$ext_port" && -z "$iface" && -z "$target_ip" && -z "$target_port" ]]; then
       continue
     fi
@@ -280,7 +296,8 @@ load_forwards() {
        && [[ "$iface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] \
        && [[ "$target_ip" =~ ^[0-9.]+$ ]] \
        && [[ "$target_port" =~ ^[0-9]+$ ]]; then
-      FORWARDS+=("${proto} ${ext_port} ${iface} ${target_ip} ${target_port}")
+      if ! validate_comment "$comment"; then comment=""; fi
+      FORWARDS+=("${proto} ${ext_port} ${iface} ${target_ip} ${target_port}${comment:+ ${comment}}")
     fi
   done < "$FORWARDS_FILE"
 }
@@ -322,7 +339,7 @@ parse_port_command() {
 
 generate_settings_file() {
   local path="$1"
-  local entry proto ext_port iface target_ip target_port port
+  local entry proto ext_port iface target_ip target_port port comment escaped_comment
   local tcp_ports="" udp_ports=""
   for entry in "${PORTS[@]:-}"; do
     [[ -n "$entry" ]] || continue
@@ -367,9 +384,15 @@ EOF
 EOF
     if (( ${#FORWARDS[@]} > 0 )); then
       for entry in "${FORWARDS[@]}"; do
-        read -r proto ext_port iface target_ip target_port <<< "$entry"
-        printf '        iifname "%s" meta nfproto ipv4 %s dport %s dnat ip to %s:%s comment "d13ns-fwd:%s:%s"\n' \
-          "$iface" "$proto" "$ext_port" "$target_ip" "$target_port" "$proto" "$ext_port"
+        read -r proto ext_port iface target_ip target_port comment <<< "$entry"
+        if [[ -n "$comment" ]]; then
+          escaped_comment=$(escape_nft_string "$comment")
+          printf '        iifname "%s" meta nfproto ipv4 %s dport %s dnat ip to %s:%s comment "%s"\n' \
+            "$iface" "$proto" "$ext_port" "$target_ip" "$target_port" "$escaped_comment"
+        else
+          printf '        iifname "%s" meta nfproto ipv4 %s dport %s dnat ip to %s:%s comment "d13ns-fwd:%s:%s"\n' \
+            "$iface" "$proto" "$ext_port" "$target_ip" "$target_port" "$proto" "$ext_port"
+        fi
       done
     fi
     cat <<'EOF'
@@ -562,19 +585,23 @@ base_set_ports() {
 }
 
 cmd_forward_add() {
-  local proto="" ext_port="" target="" iface="" p="" ep="" iif="" tip="" tport="" entry=""
+  local proto="" ext_port="" target="" iface="" comment="" p="" ep="" iif="" tip="" tport="" entry=""
+  local existing="" existing_tip="" existing_tport="" existing_comment=""
   local -a pos=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --iface) [[ $# -ge 2 ]] || die "--iface требует имя интерфейса"; iface="$2"; shift 2 ;;
       --iface=*) iface="${1#*=}"; shift ;;
+      --comment|-c) [[ $# -ge 2 ]] || die "--comment требует текст"; comment="$2"; shift 2 ;;
+      --comment=*) comment="${1#*=}"; shift ;;
       -*) die "Неизвестная опция: $1" ;;
       *) pos+=("$1"); shift ;;
     esac
   done
-  [[ ${#pos[@]} -eq 3 ]] || die "Использование: forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE]"
+  [[ ${#pos[@]} -eq 3 ]] || die "Использование: forward add <tcp|udp> <внешний_порт> <ip_назначения>:<порт> [--iface IFACE] [--comment \"Текст\"]"
   proto="${pos[0]}"; ext_port="${pos[1]}"; target="${pos[2]}"
   validate_proto "$proto" || die "Протокол должен быть tcp или udp: ${proto}"
+  validate_comment "$comment" || die "Некорректный комментарий: не более 100 байт, без переводов строк и табуляции."
   ext_port=$(normalize_port "$ext_port") || die "Некорректный внешний порт: ${pos[1]}"
   [[ "$target" != *:*:* ]] || die "IPv6-адрес назначения пока не поддерживается; укажите IPv4."
   [[ "$target" == *:* ]] || die "Цель должна быть в формате <ip_назначения>:<порт>, например 10.10.0.25:80"
@@ -589,14 +616,17 @@ cmd_forward_add() {
 
   ensure_ready
   load_forwards
-  entry="${proto} ${ext_port} ${iface} ${tip} ${tport}"
+  entry="${proto} ${ext_port} ${iface} ${tip} ${tport}${comment:+ ${comment}}"
   for existing in "${FORWARDS[@]:-}"; do
     [[ -n "$existing" ]] || continue
-    read -r p ep iif existing_tip existing_tport <<< "$existing"
+    read -r p ep iif existing_tip existing_tport existing_comment <<< "$existing"
     if [[ "$p" == "$proto" && "$ep" == "$ext_port" && "$iif" == "$iface" ]]; then
       if [[ "$existing_tip" == "$tip" && "$existing_tport" == "$tport" ]]; then
-        ok "Такой проброс уже настроен: ${iface}:${ext_port}/${proto} -> ${tip}:${tport}"
-        return 0
+        if [[ "$existing_comment" == "$comment" ]]; then
+          ok "Такой проброс уже настроен: ${iface}:${ext_port}/${proto} -> ${tip}:${tport}"
+          return 0
+        fi
+        die "Такой проброс уже настроен, но с другим комментарием. Удалите его (forward del ${proto} ${ext_port}) и добавьте заново с нужным --comment."
       fi
       die "Проброс ${proto}/${ext_port} на ${iface} уже настроен на ${existing_tip}:${existing_tport}. Сначала удалите его."
     fi
@@ -605,11 +635,11 @@ cmd_forward_add() {
   FORWARDS+=("$entry")
   save_forwards || die "Не удалось сохранить список пробросов"
   apply_settings
-  ok "Проброс добавлен: ${iface}:${ext_port}/${proto} -> ${tip}:${tport}"
+  ok "Проброс добавлен: ${iface}:${ext_port}/${proto} -> ${tip}:${tport}${comment:+ — комментарий: ${comment}}"
 }
 
 cmd_forward_del() {
-  local proto="" ext_port="" iface="" p="" ep="" iif="" tip="" tport="" item=""
+  local proto="" ext_port="" iface="" p="" ep="" iif="" tip="" tport="" comment="" item=""
   local -a pos=() next=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -630,7 +660,7 @@ cmd_forward_del() {
   local found=0
   for item in "${FORWARDS[@]:-}"; do
     [[ -n "$item" ]] || continue
-    read -r p ep iif tip tport <<< "$item"
+    read -r p ep iif tip tport comment <<< "$item"
     if [[ "$p" == "$proto" && "$ep" == "$ext_port" ]] && { [[ -z "$iface" ]] || [[ "$iif" == "$iface" ]]; }; then
       found=1
     else
@@ -655,11 +685,11 @@ cmd_forward_list() {
     printf '  нет\n'
     return 0
   fi
-  printf '  %-5s %-8s %-10s %s\n' "PROTO" "EXT" "IFACE" "TARGET"
-  local proto ext_port iface target_ip target_port
+  printf '  %-5s %-8s %-10s %-24s %s\n' "PROTO" "EXT" "IFACE" "TARGET" "COMMENT"
+  local proto ext_port iface target_ip target_port comment
   for item in "${FORWARDS[@]}"; do
-    read -r proto ext_port iface target_ip target_port <<< "$item"
-    printf '  %-5s %-8s %-10s %s:%s\n' "$proto" "$ext_port" "$iface" "$target_ip" "$target_port"
+    read -r proto ext_port iface target_ip target_port comment <<< "$item"
+    printf '  %-5s %-8s %-10s %-24s %s\n' "$proto" "$ext_port" "$iface" "${target_ip}:${target_port}" "$comment"
   done
 }
 
@@ -682,7 +712,7 @@ cmd_status() {
   ensure_ready
   load_ports
   load_forwards
-  local settings_state="отсутствует" item proto port iface tip tport
+  local settings_state="отсутствует" item proto port iface tip tport comment
   if settings_table_present; then settings_state="активна"; fi
 
   printf '\n%s=== debian13-nftables-settings ===%s\n' "$C_BOLD" "$C_RESET"
@@ -704,8 +734,10 @@ cmd_status() {
     printf '    нет\n'
   else
     for item in "${FORWARDS[@]}"; do
-      read -r proto ext_port iface tip tport <<< "$item"
-      printf '    %s/%s (%s) -> %s:%s\n' "$ext_port" "$proto" "$iface" "$tip" "$tport"
+      read -r proto ext_port iface tip tport comment <<< "$item"
+      printf '    %s/%s (%s) -> %s:%s' "$ext_port" "$proto" "$iface" "$tip" "$tport"
+      if [[ -n "$comment" ]]; then printf ' — %s' "$comment"; fi
+      printf '\n'
     done
   fi
   printf '  Security rules: входят в таблицу inet debian13_settings\n'
@@ -805,12 +837,20 @@ menu_close_port() {
 }
 
 menu_add_forward() {
-  local proto ext_port target iface
+  local proto ext_port target iface comment
+  local -a args=()
   proto=$(prompt_proto_interactive) || return 1
   ext_port=$(prompt_port_interactive "Внешний порт") || return 1
   target=$(prompt_target_interactive) || return 1
   iface=$(prompt_iface_interactive) || return 1
-  ( cmd_forward_add "$proto" "$ext_port" "$target" --iface "$iface" )
+  while true; do
+    comment=$(prompt_value "Комментарий (необязательно, Enter — без комментария)") || return 1
+    if validate_comment "$comment"; then break; fi
+    warn "Комментарий: не более 100 байт, без переводов строк и табуляции."
+  done
+  args=("$proto" "$ext_port" "$target" --iface "$iface")
+  if [[ -n "$comment" ]]; then args+=(--comment "$comment"); fi
+  ( cmd_forward_add "${args[@]}" )
 }
 
 menu_del_forward() {
